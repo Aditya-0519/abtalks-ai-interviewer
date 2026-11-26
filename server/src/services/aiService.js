@@ -211,14 +211,17 @@ const isTemporaryProviderError = (error) => {
     error?.code ||
     error?.error?.code;
 
+  // Network-level failures (DNS lookup failed, connection reset, request
+  // aborted by the timeout above) carry their real reason in error.cause.
+  const networkDetail = `${error?.cause?.code || ""} ${error?.cause?.message || ""}`;
+
   return (
     [408, 429, 500, 502, 503, 504].includes(Number(status)) ||
-    /timeout|temporarily unavailable|service unavailable|internal server error|bad gateway|gateway timeout/i.test(
-      message
+    /timeout|temporarily unavailable|service unavailable|internal server error|bad gateway|gateway timeout|fetch failed|aborted|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN/i.test(
+      `${message} ${networkDetail}`
     )
   );
 };
-
 const generateMockFallback = ({ prompt, responseSchema, reason, cause }) => {
   recordAiCall({ mode: "fallback", reason: cause });
 
@@ -252,10 +255,22 @@ export const generateStructuredResponse = async ({
     const response = await client.models.generateContent({
       model: env.GEMINI_MODEL,
       contents: prompt,
-      config: {
+       config: {
         systemInstruction,
         responseMimeType: "application/json",
         responseSchema,
+        httpOptions: {
+          // Give up on a single hung attempt after 30s instead of waiting minutes.
+          timeout: 30000,
+          // Retry short provider outages (503 "high demand", 500, 502, 504, 408)
+          // before falling back to mock answers.
+          // 429 is NOT retried: a quota error will not fix itself in seconds.
+          retryOptions: {
+            attempts: 3,
+            initialDelay: 2,
+            httpStatusCodes: [408, 500, 502, 503, 504],
+          },
+        },
       },
     });
 
