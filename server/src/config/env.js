@@ -12,4 +12,9 @@ export const env = {
 
   INTERVIEW_AI_MODE:
     process.env.INTERVIEW_AI_MODE || "live",
+
+  // When "true", interview responses include AI provenance
+  // (live | mock | fallback | none). Default: off.
+  EXPOSE_AI_PROVENANCE:
+    process.env.EXPOSE_AI_PROVENANCE === "true",
 };
