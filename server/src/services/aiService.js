@@ -222,6 +222,70 @@ const isTemporaryProviderError = (error) => {
     )
   );
 };
+
+// ---------------------------------------------------------------------------
+// Rate limiting and retry-on-429
+// ---------------------------------------------------------------------------
+// The Gemini free tier allows 15 requests per minute per model. Without a
+// limiter, a burst of interview turns exceeds it and users silently get mock
+// fallback answers. Two protections:
+//   1. A sliding-window limiter keeps us under GEMINI_RPM requests per minute.
+//   2. A per-minute 429 is retried after the delay Gemini asks for (up to
+//      GEMINI_MAX_429_RETRIES times). Daily-quota errors are not retried.
+
+// Read at call time so tests and deployments can change them. GEMINI_RPM=0 disables the limiter.
+const geminiRpm = () => {
+  const value = Number(process.env.GEMINI_RPM ?? 14);
+  return Number.isFinite(value) && value >= 0 ? value : 14;
+};
+const maxRetries429 = () => Math.max(0, Number(process.env.GEMINI_MAX_429_RETRIES ?? 2) || 0);
+const MAX_RETRY_WAIT_MS = 65000;
+
+const recentCalls = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const waitForRateLimitSlot = async () => {
+  const rpm = geminiRpm();
+  if (rpm === 0) return;
+  for (;;) {
+    const now = Date.now();
+    while (recentCalls.length && now - recentCalls[0] >= 60000) recentCalls.shift();
+    if (recentCalls.length < rpm) {
+      recentCalls.push(now);
+      return;
+    }
+    const waitMs = 60000 - (now - recentCalls[0]) + 50;
+    console.log(`RATE LIMIT: waiting ${Math.ceil(waitMs / 1000)}s to stay under ${rpm} requests/min`);
+    await sleep(waitMs);
+  }
+};
+
+// Reads Gemini's suggested wait ("retryDelay": "21s" / "Please retry in 21.5s").
+// Returns null for errors that should not be retried (e.g. daily quota).
+const retryDelayMs = (error) => {
+  const text = `${error?.message || ""} ${JSON.stringify(error?.error || "")}`;
+  if (/per.?day|PerDay|daily/i.test(text)) return null;
+  const match = text.match(/retry(?:Delay"?\s*:\s*"|\s+in\s+)(\d+(?:\.\d+)?)s/i);
+  // No suggested delay means we can't tell when the quota resets: don't retry.
+  if (!match) return null;
+  const ms = Math.ceil(Number(match[1]) * 1000) + 500;
+  return ms <= MAX_RETRY_WAIT_MS ? ms : null;
+};
+
+const callGeminiWithRateLimit = async (makeCall) => {
+  for (let attempt = 0; ; attempt += 1) {
+    await waitForRateLimitSlot();
+    try {
+      return await makeCall();
+    } catch (error) {
+      const waitMs = isQuotaOrRateLimitError(error) ? retryDelayMs(error) : null;
+      if (waitMs === null || attempt >= maxRetries429()) throw error;
+      console.warn(`GEMINI 429: retrying in ${Math.ceil(waitMs / 1000)}s (attempt ${attempt + 2})`);
+      await sleep(waitMs);
+    }
+  }
+};
+
 const generateMockFallback = ({ prompt, responseSchema, reason, cause }) => {
   recordAiCall({ mode: "fallback", reason: cause });
 
@@ -252,7 +316,7 @@ export const generateStructuredResponse = async ({
 
     const geminiStarted = Date.now();
 
-    const response = await client.models.generateContent({
+    const response = await callGeminiWithRateLimit(() => client.models.generateContent({
       model: env.GEMINI_MODEL,
       contents: prompt,
        config: {
@@ -264,7 +328,7 @@ export const generateStructuredResponse = async ({
           timeout: 30000,
           // Retry short provider outages (503 "high demand", 500, 502, 504, 408)
           // before falling back to mock answers.
-          // 429 is NOT retried: a quota error will not fix itself in seconds.
+          // 429 is handled by callGeminiWithRateLimit, not here.
           retryOptions: {
             attempts: 3,
             initialDelay: 2,
@@ -272,7 +336,7 @@ export const generateStructuredResponse = async ({
           },
         },
       },
-    });
+    }));
 
     console.log("GEMINI RESPONSE RECEIVED");
     console.log("GEMINI DURATION:", Date.now() - geminiStarted, "ms");

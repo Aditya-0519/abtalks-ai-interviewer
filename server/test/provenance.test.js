@@ -130,6 +130,7 @@ beforeEach(() => {
     throw new Error("Network access is disabled in tests");
   };
 
+  process.env.GEMINI_RPM = "0"; // no rate limiting in unit tests
   mock.method(console, "log", () => {});
   mock.method(console, "warn", () => {});
   mock.method(console, "error", () => {});
@@ -462,5 +463,47 @@ describe("provenanceMiddleware", () => {
 
     assert.equal(a.state.body.provenance.source, "live");
     assert.equal(b.state.body.provenance.source, "fallback");
+  });
+});
+// ---------- rate limiting and retry-on-429 ----------
+
+describe("rate limiting and retry-on-429", () => {
+  it("a per-minute 429 with a retry delay is retried and the answer is live", async () => {
+    process.env.GEMINI_RPM = "0";
+    const provider = makeProvider((args, n) => {
+      if (n === 1) {
+        throw providerError(
+          429,
+          'RESOURCE_EXHAUSTED: Generate content requests per minute limit exceeded. Please retry in 0.1s.'
+        );
+      }
+      return { text: JSON.stringify({ text: "Live question", difficulty: "easy" }) };
+    });
+    __setAiClientFactoryForTests(provider.factory);
+
+    await runWithProvenance(async () => {
+      const result = await generateStructuredResponse({
+        systemInstruction: "x", prompt: "p", responseSchema: questionSchema,
+      });
+      assert.equal(result.text, "Live question");
+      assert.equal(provider.calls.length, 2);
+      assert.equal(summarizeProvenance().source, "live");
+    });
+  });
+
+  it("a daily-quota 429 is not retried and falls back", async () => {
+    process.env.GEMINI_RPM = "0";
+    const provider = makeProvider(() => {
+      throw providerError(429, "Quota exceeded for requests per day. Please retry in 0.1s.");
+    });
+    __setAiClientFactoryForTests(provider.factory);
+
+    await runWithProvenance(async () => {
+      await generateStructuredResponse({
+        systemInstruction: "x", prompt: "p", responseSchema: questionSchema,
+      });
+      assert.equal(provider.calls.length, 1);
+      assert.equal(summarizeProvenance().source, "fallback");
+    });
   });
 });
